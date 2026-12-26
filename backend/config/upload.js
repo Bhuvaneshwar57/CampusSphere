@@ -1,7 +1,8 @@
-const fs = require('fs');
+
 const path = require('path');
 const crypto = require('crypto');
 const multer = require('multer');
+const supabase = require('./supabase');
 const env = require('./env');
 
 const ALLOWED_EXTENSIONS = {
@@ -33,38 +34,61 @@ const ALLOWED_MIMES = new Set([
 ]);
 
 function createUploader(bucket) {
-  const targetDir = path.join(env.upload.dir, bucket);
-  fs.mkdirSync(targetDir, { recursive: true });
+  const allowedExts = ALLOWED_EXTENSIONS[bucket];
 
-  const storage = multer.diskStorage({
-    destination: (_req, _file, cb) => cb(null, targetDir),
-    filename: (_req, file, cb) => {
+  const upload = multer({
+    storage: multer.memoryStorage(),
+    fileFilter: (_req, file, cb) => {
       const ext = path.extname(file.originalname || '').toLowerCase();
-      const safeName = `${Date.now()}-${crypto.randomUUID()}${ext}`;
-      cb(null, safeName);
+
+      if (!allowedExts.includes(ext)) {
+        return cb(new Error(`File extension '${ext}' is not allowed.`));
+      }
+
+      if (file.mimetype && !ALLOWED_MIMES.has(file.mimetype)) {
+        return cb(new Error(`MIME type '${file.mimetype}' is not permitted.`));
+      }
+
+      return cb(null, true);
     },
-  });
-
-  const allowedExts = ALLOWED_EXTENSIONS[bucket] || ALLOWED_EXTENSIONS.materials;
-
-  const fileFilter = (_req, file, cb) => {
-    const ext = path.extname(file.originalname || '').toLowerCase();
-    if (!allowedExts.includes(ext)) {
-      return cb(new Error(`File extension '${ext}' is not allowed for ${bucket}. Allowed: ${allowedExts.join(', ')}`));
-    }
-    if (file.mimetype && !ALLOWED_MIMES.has(file.mimetype)) {
-      return cb(new Error(`MIME type '${file.mimetype}' is not permitted.`));
-    }
-    return cb(null, true);
-  };
-
-  return multer({
-    storage,
-    fileFilter,
     limits: {
       fileSize: env.upload.maxFileSizeMb * 1024 * 1024,
     },
   });
+
+  return {
+    single(fieldName) {
+      const parseFile = upload.single(fieldName);
+
+      return (req, res, next) => {
+        parseFile(req, res, async (parseError) => {
+          if (parseError) return next(parseError);
+          if (!req.file) return next();
+
+          try {
+            const ext = path.extname(req.file.originalname || '').toLowerCase();
+            const filename = `${crypto.randomUUID()}${ext}`;
+
+            const { error } = await supabase.storage
+              .from(bucket)
+              .upload(filename, req.file.buffer, {
+                contentType: req.file.mimetype || 'application/octet-stream',
+                upsert: false,
+              });
+
+            if (error) throw error;
+
+            req.file.filename = filename;
+            req.file.storageBucket = bucket;
+
+            return next();
+          } catch (error) {
+            return next(error);
+          }
+        });
+      };
+    },
+  };
 }
 
 module.exports = {
